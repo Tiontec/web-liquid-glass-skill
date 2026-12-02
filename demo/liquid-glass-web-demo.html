@@ -1,0 +1,357 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>液态玻璃 · 网页版演示（WebGL SDF 折射）</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #1b1430; }
+  #gl { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; touch-action: none; cursor: grab; }
+  #hint {
+    position: fixed; top: 10px; left: 12px; color: rgba(255,255,255,.85);
+    font: 12px/1.6 system-ui, sans-serif; text-shadow: 0 1px 4px rgba(0,0,0,.5);
+    pointer-events: none; user-select: none;
+  }
+  #panel {
+    position: fixed; left: 0; right: 0; bottom: 0; padding: 8px 10px calc(8px + env(safe-area-inset-bottom));
+    background: rgba(15, 10, 30, .72); -webkit-backdrop-filter: blur(14px) saturate(1.5);
+    backdrop-filter: blur(14px) saturate(1.5);
+    border-top: 1px solid rgba(255,255,255,.14);
+    display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center;
+    color: #eee; font: 11px/1.4 system-ui, sans-serif;
+  }
+  #panel label { display: inline-flex; align-items: center; gap: 4px; }
+  #panel input[type=range] { width: 88px; accent-color: #8ea6ff; }
+  #panel input[type=checkbox] { accent-color: #8ea6ff; }
+  #panel .val { display: inline-block; min-width: 26px; text-align: right; color: #9fb2ff; }
+  #panel button {
+    background: rgba(255,255,255,.12); color: #fff; border: 1px solid rgba(255,255,255,.25);
+    border-radius: 8px; padding: 3px 10px; font: inherit; cursor: pointer;
+  }
+  #err {
+    position: fixed; inset: 40% 10% auto; text-align: center; color: #ffb4b4;
+    font: 14px/1.6 system-ui, sans-serif; display: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="hint">液态玻璃 · WebGL 演示<br>拖动玻璃卡片 / 圆形按钮 —— 边缘会把背后的亮线「掰弯」，中心保持笔直</div>
+<div id="panel">
+  <label>带宽 <input id="pHeight" type="range" min="4" max="48" step="1" value="24"><span class="val" id="vHeight">24</span></label>
+  <label>强度 <input id="pAmount" type="range" min="0" max="80" step="1" value="38"><span class="val" id="vAmount">38</span></label>
+  <label>深度 <input id="pDepth" type="range" min="0" max="1" step="0.05" value="0.25"><span class="val" id="vDepth">0.25</span></label>
+  <label>边缘光 <input id="pRim" type="range" min="0" max="1" step="0.05" value="0.55"><span class="val" id="vRim">0.55</span></label>
+  <label>圆角 <input id="pRadius" type="range" min="0" max="64" step="1" value="28"><span class="val" id="vRadius">28</span></label>
+  <label><input id="pFill" type="checkbox" checked>fill</label>
+  <label><input id="pFace" type="checkbox" checked>face</label>
+  <button id="pReset">重置位置</button>
+  <span id="fps" style="opacity:.6"></span>
+</div>
+<div id="err"></div>
+<script>
+'use strict';
+
+/* ==================== Shaders（GLSL ES 1.00，与 liquid-glass 2.3.0 Android GLES 版同源） ==================== */
+
+const VERT = [
+  'attribute vec2 a_position;',
+  'void main() { gl_Position = vec4(a_position, 0.0, 1.0); }'
+].join('\n');
+
+const FRAG = [
+'precision highp float;',
+'uniform sampler2D u_scene;',
+'uniform vec2  u_res;',
+'uniform vec2  u_px;',
+'uniform vec2  u_cardCenter;',
+'uniform vec2  u_cardHalf;',
+'uniform float u_cardRadius;',
+'uniform vec2  u_fabCenter;',
+'uniform float u_fabRadius;',
+'uniform float u_refractionHeight;',
+'uniform float u_refractionAmount;',
+'uniform float u_depthEffect;',
+'uniform float u_rimStrength;',
+'uniform float u_fillOn;',
+'uniform float u_faceOn;',
+
+'float circleMap(float x) { return 1.0 - sqrt(max(0.0, 1.0 - x * x)); }',
+
+'vec2 safeNormalize(vec2 v) {',
+'    float l = length(v);',
+'    return l > 1e-5 ? v / l : vec2(0.0);',
+'}',
+
+'float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }',
+
+'vec2 clampUv(vec2 uv) { return clamp(uv, u_px * 0.5, vec2(1.0) - u_px * 0.5); }',
+'vec3 scene(vec2 uv) { return texture2D(u_scene, clampUv(uv)).rgb; }',
+
+'float sdRoundedRect(vec2 p, vec2 hs, float r) {',
+'    vec2 q = abs(p) - (hs - vec2(r));',
+'    float outside = length(max(q, 0.0)) - r;',
+'    float inside  = min(max(q.x, q.y), 0.0);',
+'    return outside + inside;',
+'}',
+
+'vec2 gradRoundedRect(vec2 p, vec2 hs, float r) {',
+'    vec2 q = abs(p) - (hs - vec2(r));',
+'    if (q.x >= 0.0 || q.y >= 0.0) return sign(p) * safeNormalize(max(q, 0.0));',
+'    float gx = step(q.y, q.x);',
+'    return sign(p) * vec2(gx, 1.0 - gx);',
+'}',
+
+'vec3 applyGlass(vec3 base, vec2 centerPx, vec2 hs, float radius, float circleR) {',
+'    vec2 p = gl_FragCoord.xy - centerPx;',
+'    float sd; vec2 grad;',
+'    if (circleR > 0.0) {',
+'        sd = length(p) - circleR;',
+'        grad = safeNormalize(p);',
+'    } else {',
+'        float r = min(radius, min(hs.x, hs.y));',
+'        sd = sdRoundedRect(p, hs, r);',
+'        grad = safeNormalize(gradRoundedRect(p, hs, r) + u_depthEffect * safeNormalize(p));',
+'    }',
+'    float aa = 1.5 * u_px.y;',
+'    float mask = 1.0 - smoothstep(-aa, aa, sd);',
+'    if (mask <= 0.0) return base;',
+'    float t = clamp(1.0 - (-sd) / u_refractionHeight, 0.0, 1.0);',
+'    float d = circleMap(t) * u_refractionAmount;',
+'    vec2 refractPx = gl_FragCoord.xy + d * grad;',
+'    vec3 refr = scene(refractPx / u_res);',
+'    vec3 dir  = scene(gl_FragCoord.xy / u_res);',
+'    vec3 c = refr;',
+'    if (u_fillOn > 0.5) {',
+'        vec3 w = vec3(0.15, 0.15, 0.45);',
+'        vec3 b = w.x * min(refr, dir) + w.y * max(refr, dir) + (1.0 - w.x - w.y) * refr;',
+'        c = mix(b, dir, w.z);',
+'    }',
+'    if (u_faceOn > 0.5) {',
+'        float L = luma(c);',
+'        float roll = 0.8;',
+'        float gain = clamp(1.0 - L * roll, 0.0, 1.0);',
+'        float k = 1.0 + 0.3 * (1.0 - gain);',
+'        c = mix(vec3(L * gain), c * gain, k);',
+'        L = luma(c);',
+'        vec4 mf = vec4(0.0, 1.0, 1.05, 0.18);',
+'        c = mf.x + L * (mf.y - mf.x) + (c - L) * mf.z;',
+'        c = mix(c, vec3(1.0), mf.w);',
+'    }',
+'    float rim = 1.0 - smoothstep(0.0, u_refractionHeight * 0.15, -sd);',
+'    float topBias = 1.0 - 0.45 * smoothstep(-1.0, 1.0, -safeNormalize(p).y);',
+'    c += vec3(0.9) * u_rimStrength * rim * topBias;',
+'    return mix(base, clamp(c, 0.0, 1.0), mask);',
+'}',
+
+'void main() {',
+'    vec3 col = scene(gl_FragCoord.xy / u_res);',
+'    col = applyGlass(col, u_cardCenter, u_cardHalf, u_cardRadius, 0.0);',
+'    col = applyGlass(col, u_fabCenter,  vec2(0.0), 0.0, u_fabRadius);',
+'    gl_FragColor = vec4(col, 1.0);',
+'}'
+].join('\n');
+
+/* ==================== GL 初始化 ==================== */
+
+const canvas = document.getElementById('gl');
+const gl = canvas.getContext('webgl', { alpha: false, antialias: true, premultipliedAlpha: true })
+        || canvas.getContext('experimental-webgl', { alpha: false });
+if (!gl) {
+  const err = document.getElementById('err');
+  err.style.display = 'block';
+  err.textContent = '此浏览器不支持 WebGL，无法演示真折射（可参考技能包 css-approximations.md 的 CSS 方案）。';
+  throw new Error('no webgl');
+}
+
+function compile(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS))
+    throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+const prog = gl.createProgram();
+gl.attachShader(prog, compile(gl.VERTEX_SHADER, VERT));
+gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, FRAG));
+gl.linkProgram(prog);
+if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+gl.useProgram(prog);
+
+const quad = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+const aPos = gl.getAttribLocation(prog, 'a_position');
+gl.enableVertexAttribArray(aPos);
+gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+const U = {};
+['u_scene','u_res','u_px','u_cardCenter','u_cardHalf','u_cardRadius','u_fabCenter',
+ 'u_fabRadius','u_refractionHeight','u_refractionAmount','u_depthEffect','u_rimStrength',
+ 'u_fillOn','u_faceOn'].forEach(n => U[n] = gl.getUniformLocation(prog, n));
+
+const tex = gl.createTexture();
+gl.bindTexture(gl.TEXTURE_2D, tex);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+/* ==================== 背景（离屏 2D canvas → 纹理，方案 A） ==================== */
+
+const bg = document.createElement('canvas');
+const bgCtx = bg.getContext('2d');
+let dpr = 1, cssW = 1, cssH = 1;
+
+function paintBg() {
+  const c = bgCtx, W = cssW, H = cssH;
+  c.setTransform(dpr, 0, 0, dpr, 0, 0);
+  // 渐变底
+  const g = c.createLinearGradient(0, 0, W, H);
+  g.addColorStop(0, '#667eea'); g.addColorStop(1, '#764ba2');
+  c.fillStyle = g; c.fillRect(0, 0, W, H);
+  // 斜条纹（淡）
+  c.strokeStyle = 'rgba(255,255,255,0.07)'; c.lineWidth = 10;
+  for (let i = -H; i < W + H; i += 44) {
+    c.beginPath(); c.moveTo(i, 0); c.lineTo(i + H, H); c.stroke();
+  }
+  // 棋盘（淡）
+  for (let y = 0; y < H; y += 24)
+    for (let x = 0; x < W; x += 24)
+      if (((x / 24 + y / 24) | 0) % 2 === 0) {
+        c.fillStyle = 'rgba(255,255,255,0.05)'; c.fillRect(x, y, 24, 24);
+      }
+  // 彩色圆（看色散）
+  c.fillStyle = 'rgba(255,170,80,0.85)';  c.beginPath(); c.arc(W * 0.16, H * 0.72, 30, 0, 7); c.fill();
+  c.fillStyle = 'rgba(80,220,255,0.85)';  c.beginPath(); c.arc(W * 0.86, H * 0.78, 26, 0, 7); c.fill();
+  c.fillStyle = 'rgba(120,255,150,0.8)';  c.beginPath(); c.arc(W * 0.52, H * 0.88, 22, 0, 7); c.fill();
+  // 亮线：横一条（会被玻璃掰弯的主验证物）+ 竖一条
+  c.fillStyle = 'rgba(255,255,255,0.95)';
+  c.fillRect(0, H * 0.42 - 1.5, W, 3);
+  c.fillStyle = 'rgba(255,255,255,0.8)';
+  c.fillRect(W * 0.5 - 1, 0, 2, H);
+  // 大字
+  c.fillStyle = 'rgba(255,255,255,0.9)';
+  c.font = 'bold ' + Math.min(46, W * 0.09) + 'px system-ui, sans-serif';
+  c.textAlign = 'center';
+  c.fillText('液态玻璃 Liquid Glass', W * 0.5, H * 0.2);
+  c.font = '13px system-ui, sans-serif';
+  c.fillStyle = 'rgba(255,255,255,0.6)';
+  c.fillText('SDF 折射 + circleMap 滚降 + fill/face/rim 材质分层', W * 0.5, H * 0.2 + 22);
+}
+
+function uploadBg() {
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);   // ★ 2D 行序向下 → GL y-up
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bg);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+}
+
+/* ==================== 玻璃状态（CSS px，y-down；传 uniform 时换算） ==================== */
+
+const DEFAULTS = () => ({
+  card: { cx: 0.32, cy: 0.46, hw: 108, hh: 62, r: 28 },   // cx/cy 为比例，运行时乘 css 尺寸
+  fab:  { cx: 0.70, cy: 0.32, r: 54 }
+});
+let S = DEFAULTS();
+const cardPx = () => ({ cx: S.card.cx * cssW, cy: S.card.cy * cssH, hw: S.card.hw, hh: S.card.hh, r: S.card.r });
+const fabPx  = () => ({ cx: S.fab.cx  * cssW, cy: S.fab.cy  * cssH, r:  S.fab.r });
+
+const ui = () => ({
+  h:     +document.getElementById('pHeight').value,
+  amt:   +document.getElementById('pAmount').value,
+  depth: +document.getElementById('pDepth').value,
+  rim:   +document.getElementById('pRim').value,
+  rad:   +document.getElementById('pRadius').value,
+  fill:   document.getElementById('pFill').checked,
+  face:   document.getElementById('pFace').checked
+});
+
+/* ==================== 拖拽 ==================== */
+
+let drag = null;
+const pos = e => { const r = canvas.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+function hitTest(pt) {
+  const f = fabPx();
+  if (Math.hypot(pt.x - f.cx, pt.y - f.cy) <= f.r + 10) return 'fab';
+  const c = cardPx();
+  if (Math.abs(pt.x - c.cx) <= c.hw + 10 && Math.abs(pt.y - c.cy) <= c.hh + 10) return 'card';
+  return null;
+}
+canvas.addEventListener('pointerdown', e => {
+  const k = hitTest(pos(e));
+  if (!k) return;
+  const p = pos(e), o = k === 'fab' ? S.fab : S.card;
+  drag = { k, ox: o.cx - p.x / cssW, oy: o.cy - p.y / cssH };
+  canvas.setPointerCapture(e.pointerId);
+  canvas.style.cursor = 'grabbing';
+});
+canvas.addEventListener('pointermove', e => {
+  if (!drag) { canvas.style.cursor = hitTest(pos(e)) ? 'grab' : 'default'; return; }
+  const p = pos(e);
+  const o = drag.k === 'fab' ? S.fab : S.card;
+  o.cx = Math.min(0.98, Math.max(0.02, p.x / cssW + drag.ox));
+  o.cy = Math.min(0.98, Math.max(0.02, p.y / cssH + drag.oy));
+});
+const endDrag = () => { drag = null; canvas.style.cursor = 'default'; };
+canvas.addEventListener('pointerup', endDrag);
+canvas.addEventListener('pointercancel', endDrag);
+document.getElementById('pReset').addEventListener('click', () => { S = DEFAULTS(); });
+
+/* ==================== 尺寸 / 渲染循环 ==================== */
+
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 3);
+  cssW = window.innerWidth; cssH = window.innerHeight;
+  canvas.width = Math.round(cssW * dpr);
+  canvas.height = Math.round(cssH * dpr);
+  bg.width = canvas.width; bg.height = canvas.height;
+  paintBg();
+  uploadBg();
+}
+window.addEventListener('resize', resize);
+resize();
+
+let frames = 0, tLast = performance.now();
+function frame() {
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.useProgram(prog);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.uniform1i(U.u_scene, 0);
+  gl.uniform2f(U.u_res, canvas.width, canvas.height);
+  gl.uniform2f(U.u_px, 1 / canvas.width, 1 / canvas.height);
+
+  const c = cardPx(), f = fabPx(), p = ui();
+  gl.uniform2f(U.u_cardCenter, c.cx * dpr, (cssH - c.cy) * dpr);   // ★ y 翻转
+  gl.uniform2f(U.u_cardHalf,   c.hw * dpr, c.hh * dpr);
+  gl.uniform1f(U.u_cardRadius, Math.min(p.rad, 64) * dpr);
+  gl.uniform2f(U.u_fabCenter,  f.cx * dpr, (cssH - f.cy) * dpr);
+  gl.uniform1f(U.u_fabRadius,  f.r * dpr);
+  gl.uniform1f(U.u_refractionHeight, p.h * dpr);
+  gl.uniform1f(U.u_refractionAmount, p.amt * dpr);
+  gl.uniform1f(U.u_depthEffect, p.depth);
+  gl.uniform1f(U.u_rimStrength, p.rim);
+  gl.uniform1f(U.u_fillOn, p.fill ? 1 : 0);
+  gl.uniform1f(U.u_faceOn, p.face ? 1 : 0);
+
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+  frames++;
+  const now = performance.now();
+  if (now - tLast > 800) {
+    document.getElementById('fps').textContent =
+      Math.round(frames * 1000 / (now - tLast)) + ' fps · ' + dpr + 'x';
+    frames = 0; tLast = now;
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+/* 滑杆数值回显 */
+['pHeight','pAmount','pDepth','pRim','pRadius'].forEach(id => {
+  const el = document.getElementById(id), out = document.getElementById('v' + id.slice(1));
+  el.addEventListener('input', () => { out.textContent = el.value; });
+});
+</script>
+</body>
+</html>
